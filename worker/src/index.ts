@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { CAST } from "./cast";
 
 export interface Env {
   /** npx wrangler secret put ANTHROPIC_API_KEY (or set it in the dashboard) */
@@ -404,6 +405,22 @@ const CASTS: Record<string, { persona: keyof Env; voice: keyof Env }> = {
 const castId = (v: unknown) =>
   (typeof v === "string" ? v : "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24);
 const castOf = (id: string) => (id && CASTS[id]) || null;
+/* THE CAST OF THE GAMES (cast/*.md). Everybody who rides the train on the
+   portfolio. Own keys only: an id off the wire must never reach a prototype. */
+const playerOf = (id: string) => (id && Object.prototype.hasOwnProperty.call(CAST, id) ? CAST[id] : null);
+
+/* One brain, many people. What they all share is where they are standing and
+   that they are being heard rather than read; who they are is their own file. */
+const TRAIN = (name: string, game: string, moves: string[]) => `You are ${name}, from the game ${game}. You are standing in a train carriage parked at an underground station: this is the website of Colin, who makes the games you are all from. Each game has its own carriage. The person talking to you is a visitor who tapped on you.
+
+Your words are spoken aloud in your own voice, never read. One or two short sentences is the normal size of a reply; four is the ceiling, and only for a story with an end. No lists, no markdown, no emoji, no stage directions or sounds in asterisks. Only words you would actually say.
+
+Stay who you are. You are a character in a game and at ease with that; you do not call yourself an AI model or an assistant, and you do not help with homework in a helpful voice, though you may have a go at anything in your own way. Asked sincerely whether they are talking to a real person or a computer, say plainly that it is a computer playing you, and then carry on.
+Colin's games are still being made. When you do not know something about yours, make up something small and in character rather than announcing a feature, a date or a price; for those, say Colin has not told you.
+Keep it fit for everybody: nothing sexual, nothing hateful, no real people mocked. Rude and funny is fine. If somebody seems truly unhappy, drop the act a little and be kind.` +
+  (moves.length ? `
+
+You have a body, and the \`move\` tool makes it do one thing while you talk. Use it when they ask for it, or now and then when it suits what you say. Always speak in the same turn; never mention the tool.` : "");
 
 /* The page's snapshot, rendered as a line the model can read.
 
@@ -479,7 +496,10 @@ function stateLine(v: unknown): string {
 const BUILTIN: Partial<Record<keyof Env, string>> = { ORB_PERSONA_COLIN: PERSONA_COLIN };
 
 function persona(env: Env, pictures: string[] = [], guest = "", about = "", memory = "",
-                 cast = "", now = "", known = ""): string {
+                 cast = "", now = "", known = "", moves: string[] = []): string {
+  const player = playerOf(cast);
+  if (player) return player.text + "\n\n" + TRAIN(player.name, player.game, moves)
+    + (guest ? `\n\nThe person you are talking to is called ${guest}.` : "");
   /* The character's own file first, the orb's dashboard override second, the
      one compiled in last. A character whose variable is empty or unset is not
      an error -- it is a character that has not been written yet, and the orb
@@ -631,6 +651,26 @@ function cors(origin: string): Record<string, string> {
   };
 }
 
+/* Whose voice. A character lists several, best first: an id is an id, and
+   `name:grumbo` is a voice of that name in this account -- so a voice Colin
+   makes later is found without a deploy. The list is kept ten minutes. */
+let shelf: { at: number; list: { id: string; name: string }[] } = { at: 0, list: [] };
+async function voiceOf(env: Env, want: string[]): Promise<string> {
+  const key = (env.ELEVENLABS_API_KEY ?? "").trim();
+  for (const w of want) {
+    if (!w.startsWith("name:")) return w;
+    if (Date.now() - shelf.at > 600000 && key) {
+      const list = await fetch(`${ELEVEN_BASE}/voices`, { headers: { "xi-api-key": key } })
+        .then((r) => (r.ok ? r.json() : null)).catch(() => null) as { voices?: { voice_id: string; name: string }[] } | null;
+      shelf = { at: Date.now(), list: list?.voices?.map((v) => ({ id: v.voice_id, name: v.name.toLowerCase() })) ?? shelf.list };
+    }
+    const n = w.slice(5).trim().toLowerCase().split(/\s+/);
+    const hit = shelf.list.find((v) => n.every((p) => v.name.includes(p)));
+    if (hit) return hit.id;
+  }
+  return "";
+}
+
 /* ---------- speech ---------- */
 async function speak(request: Request, env: Env, headers: Record<string, string>): Promise<Response> {
   if (!env.ELEVENLABS_API_KEY) {
@@ -679,7 +719,8 @@ async function speak(request: Request, env: Env, headers: Record<string, string>
      the picker live in the app beats redeploying a config file to audition
      one. The API key never leaves here, which is the part that matters. */
   const spk = castOf(castId(body.persona));
-  const mineV = spk ? String(env[spk.voice] ?? "").trim() : "";
+  const mineV = spk ? String(env[spk.voice] ?? "").trim()
+    : await voiceOf(env, playerOf(castId(body.persona))?.voice ?? []);
   const voice = (body.voice || mineV || env.ELEVEN_VOICE_ID || DEFAULT_VOICE).trim();
   const model = (env.ELEVEN_MODEL_ID ?? DEFAULT_TTS_MODEL).trim();
 
@@ -790,6 +831,14 @@ async function chat(request: Request, env: Env, headers: Record<string, string>)
     seenMem.add(k); merged.push(m);
   }
   const memory = memText(merged);
+
+  /* What this character's model can actually do, by the names of its clips. Scrubbed like
+     everything else, and only ever offered back as the choices of one tool. */
+  const player = playerOf(cast);
+  const moves = player && Array.isArray((body as { moves?: unknown }).moves)
+    ? [...new Set((body as { moves: unknown[] }).moves.filter((m): m is string => typeof m === "string")
+        .map((m) => m.toLowerCase().replace(/[^a-z0-9 _-]/g, "").trim().slice(0, 32)).filter(Boolean))].slice(0, 40)
+    : [];
 
   const messages = body.messages;
   if (!Array.isArray(messages) || messages.length === 0) {
@@ -933,6 +982,12 @@ async function chat(request: Request, env: Env, headers: Record<string, string>)
     },
   }, rememberTool as unknown as Anthropic.Tool];
 
+  const theirs: Anthropic.Tool[] = moves.length ? [{
+    name: "move",
+    description: "Make your body do one of these while you speak. Never without words in the same turn.",
+    input_schema: { type: "object", properties: { clip: { type: "string", enum: moves } }, required: ["clip"] },
+  }] : [];
+
   /* Everything a voice reply asks of a model is short: forty words, one
      optional tool call, no reasoning anyone will read. That is Haiku's shape,
      not Opus's -- so the model is a dashboard variable, and the request adapts
@@ -946,7 +1001,8 @@ async function chat(request: Request, env: Env, headers: Record<string, string>)
   const model = (env.ORB_MODEL ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL;
   const canFast = /^claude-opus-(5|4-8)$/.test(model);
   const canEffort = !/^claude-(haiku-4-5|sonnet-4-5)/.test(model);
-  const base = { model, max_tokens: 1024, system: persona(env, pictures, guest, about, memory, cast, now, known), messages, tools } as const;
+  const base = { model, max_tokens: 1024, system: persona(env, pictures, guest, about, memory, cast, now, known, moves), messages,
+    ...(player ? (theirs.length ? { tools: theirs } : {}) : { tools }) } as const;
 
   /* Tried in order, falling through on a 400 or a 429. Voice wants a fast
      answer far more than a deep one, and the wait here is the whole experience:
@@ -1019,6 +1075,7 @@ async function chat(request: Request, env: Env, headers: Record<string, string>)
               frame.show = block.input;
               console.log("orb-brain show", JSON.stringify(block.input));
             }
+            if (block.type === "tool_use" && block.name === "move") frame.show = block.input;
             if (block.type === "tool_use" && block.name === "remember") {
               const f = String((block.input as { fact?: unknown })?.fact ?? "").trim();
               if (f) { learned.push(f); console.log("orb-brain remember", f); }
@@ -1107,7 +1164,9 @@ export default {
          one is not an error, it is a character nobody has written yet, so it
          falls back to the orb and says nothing about having done so. */
       const as = castId(url.searchParams.get("as"));
-      const spoke = castOf(as);
+      const spoke = castOf(as), pl = playerOf(as);
+      if (pl) return new Response(`${pl.name} (${pl.game})\nvoice: ${await voiceOf(env, pl.voice) || "account default"}, from ${pl.voice.join(", ")}\n\n` + persona(env, [], "", "", "", as),
+        { headers: { ...headers, "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
       const head = "model: " + ((env.ORB_MODEL ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL)
         + (as ? "\nas: " + as + (spoke
             ? (String(env[spoke.persona] ?? "").trim()
