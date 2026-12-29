@@ -671,6 +671,38 @@ async function voiceOf(env: Env, want: string[]): Promise<string> {
   return "";
 }
 
+/* ---------- hearing ----------
+   What a visitor just said, as text. The browser's own recogniser beeps on an
+   iPhone every time it starts and stops and nothing can silence it, so the page
+   records quietly and sends one short sentence here. Our own pages only, and
+   small: twenty seconds of 16 kHz mono is 640 KB. Nothing is stored. */
+const HEAR_MAX = 900_000;
+async function hear(request: Request, env: Env, headers: Record<string, string>, ours: boolean): Promise<Response> {
+  if (!ours) return new Response("not from here", { status: 403, headers });
+  const key = (env.ELEVENLABS_API_KEY ?? "").trim();
+  if (!key) return new Response("No ELEVENLABS_API_KEY on this Worker.", { status: 501, headers });
+  if (Number(request.headers.get("content-length") ?? 0) > HEAR_MAX) return new Response("too long", { status: 413, headers });
+  const wav = await request.arrayBuffer();
+  if (wav.byteLength < 4000 || wav.byteLength > HEAR_MAX) return new Response("too short or too long", { status: 413, headers });
+  let last = 0;
+  for (const model of ["scribe_v2", "scribe_v1"]) {
+    const form = new FormData();
+    form.set("model_id", model);
+    form.set("language_code", "en");
+    form.set("tag_audio_events", "false");
+    form.set("timestamps_granularity", "none");
+    form.set("file", new File([wav], "said.wav", { type: "audio/wav" }));
+    const res = await fetch(`${ELEVEN_BASE}/speech-to-text`, { method: "POST", headers: { "xi-api-key": key }, body: form }).catch(() => null);
+    if (res?.ok) {
+      const j = (await res.json()) as { text?: string };
+      return new Response(JSON.stringify({ text: (j.text ?? "").trim().slice(0, 1000) }), { headers: { ...headers, "content-type": "application/json", "cache-control": "no-store" } });
+    }
+    last = res?.status ?? 0;
+    if (last === 401 || last === 429) break;       // not a question of which model
+  }
+  return new Response("hearing failed: " + last, { status: 502, headers });
+}
+
 /* ---------- speech ---------- */
 async function speak(request: Request, env: Env, headers: Record<string, string>): Promise<Response> {
   if (!env.ELEVENLABS_API_KEY) {
@@ -1191,6 +1223,7 @@ export default {
     }
 
     if (request.method !== "POST") return new Response("POST only", { status: 405, headers });
+    if (path === "/hear") return hear(request, env, headers, allowed.includes("*") || allowed.includes(from));
     if (path === "/speak") return speak(request, env, headers);
     return chat(request, env, headers);
   },
